@@ -1,0 +1,276 @@
+//@version=5
+indicator("Custom OB — Cuerpos + Desplazamiento", overlay=true, max_boxes_count=500, max_labels_count=500)
+
+// ─── INPUTS ──────────────────────────────────────────────────────────────────
+i_maxCandles    = input.int(8,     "Máx. velas del grupo OB",                  minval=1, maxval=20)
+i_minCandles    = input.int(1,     "Mín. velas del grupo OB",                  minval=1, maxval=10)
+i_dispCandles   = input.int(5,     "Máx. velas para validar desplazamiento",   minval=1, maxval=20)
+i_showBull      = input.bool(true,  "Mostrar OB alcistas (+OB)")
+i_showBear      = input.bool(true,  "Mostrar OB bajistas (-OB)")
+i_hideMitigated = input.bool(false, "Ocultar OB mitigados")
+i_extend        = input.bool(true,  "Extender rectángulos hacia la derecha")
+i_colorBull     = input.color(color.new(color.green, 70), "Color OB alcista")
+i_colorBear     = input.color(color.new(color.red,   70), "Color OB bajista")
+i_maxOB         = input.int(50,    "Máximo de OB visibles",                    minval=1, maxval=500)
+
+// ─── ARRAYS ───────────────────────────────────────────────────────────────────
+// Cada índice de array corresponde a un OB activo.
+// Bull arrays = OBs alcistas, Bear arrays = OBs bajistas.
+var box[]   bullBoxes  = array.new_box()
+var box[]   bearBoxes  = array.new_box()
+var float[] bullTop    = array.new_float()
+var float[] bullBot    = array.new_float()
+var float[] bearTop    = array.new_float()
+var float[] bearBot    = array.new_float()
+var bool[]  bullMit    = array.new_bool()
+var bool[]  bearMit    = array.new_bool()
+var label[] bullLabels = array.new_label()
+var label[] bearLabels = array.new_label()
+var int[]   bullLeft   = array.new_int()   // bar_index del lado izquierdo del box
+var int[]   bearLeft   = array.new_int()
+
+// ─── LÓGICA PRINCIPAL ─────────────────────────────────────────────────────────
+// Todo corre sobre velas confirmadas para evitar repaint.
+if barstate.isconfirmed
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // SECCIÓN 4 — MITIGACIÓN
+    // Se evalúa ANTES de crear nuevos OBs para que el OB recién formado
+    // no sea mitigado en la misma vela que lo origina.
+    // Condición de toque: la vela actual (mechas) se superpone con la zona del OB.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    // — Mitigación OBs alcistas —
+    if array.size(bullBoxes) > 0
+        for i = array.size(bullBoxes) - 1 to 0 by -1
+            if not array.get(bullMit, i)
+                obT = array.get(bullTop, i)
+                obB = array.get(bullBot, i)
+                // Toque: la vela actual penetra la zona [obB, obT]
+                if low <= obT and high >= obB
+                    array.set(bullMit, i, true)
+                    if i_hideMitigated
+                        box.delete(array.get(bullBoxes, i))
+                        label.delete(array.get(bullLabels, i))
+                        array.remove(bullBoxes,  i)
+                        array.remove(bullLabels, i)
+                        array.remove(bullTop,    i)
+                        array.remove(bullBot,    i)
+                        array.remove(bullMit,    i)
+                        array.remove(bullLeft,   i)
+                    else
+                        // Reducir opacidad para indicar mitigación
+                        box.set_bgcolor(array.get(bullBoxes, i),      color.new(color.green, 90))
+                        box.set_border_color(array.get(bullBoxes, i), color.new(color.green, 80))
+
+    // — Mitigación OBs bajistas —
+    if array.size(bearBoxes) > 0
+        for i = array.size(bearBoxes) - 1 to 0 by -1
+            if not array.get(bearMit, i)
+                obT = array.get(bearTop, i)
+                obB = array.get(bearBot, i)
+                if high >= obB and low <= obT
+                    array.set(bearMit, i, true)
+                    if i_hideMitigated
+                        box.delete(array.get(bearBoxes, i))
+                        label.delete(array.get(bearLabels, i))
+                        array.remove(bearBoxes,  i)
+                        array.remove(bearLabels, i)
+                        array.remove(bearTop,    i)
+                        array.remove(bearBot,    i)
+                        array.remove(bearMit,    i)
+                        array.remove(bearLeft,   i)
+                    else
+                        box.set_bgcolor(array.get(bearBoxes, i),      color.new(color.red, 90))
+                        box.set_border_color(array.get(bearBoxes, i), color.new(color.red, 80))
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // SECCIÓN 1+2+3 — DETECCIÓN Y DIBUJO DEL +OB (OB ALCISTA)
+    //
+    // Trigger: vela actual es alcista (cuerpo).
+    // Paso 1 — Detectar el último grupo consecutivo de velas BAJISTAS mirando atrás.
+    // Paso 2 — Validar desplazamiento: close actual > high de la primera vela del grupo.
+    // Paso 3 — Dibujar rectángulo usando solo los cuerpos del grupo.
+    // ═══════════════════════════════════════════════════════════════════════════
+    if i_showBull and close > open
+
+        // ── PASO 1: encontrar el grupo bajista más reciente ──────────────────
+        // groupEnd_b   = offset de la vela bajista MÁS RECIENTE del grupo
+        // groupStart_b = offset de la vela bajista MÁS ANTIGUA del grupo
+        // Ambos expresados como número de barras hacia atrás desde la barra actual.
+        groupEnd_b   = -1
+        groupStart_b = -1
+        groupCount_b = 0
+
+        // Buscar la vela bajista más reciente dentro del rango de desplazamiento.
+        // Se saltan velas alcistas intermedias (parte del desplazamiento multivela).
+        for j = 1 to i_dispCandles
+            if not na(close[j]) and close[j] < open[j]
+                groupEnd_b := j
+                break
+
+        // Contar cuántas velas bajistas consecutivas hay desde groupEnd_b hacia atrás.
+        // Se detiene en la primera vela NO bajista o al alcanzar i_maxCandles.
+        if groupEnd_b != -1
+            for k = groupEnd_b to groupEnd_b + i_maxCandles - 1
+                if not na(close[k]) and close[k] < open[k]
+                    groupStart_b := k
+                    groupCount_b += 1
+                else
+                    break
+
+        // ── PASO 2: validar tamaño del grupo y desplazamiento ────────────────
+        if groupCount_b >= i_minCandles and groupCount_b <= i_maxCandles
+            // refWick = mecha superior de la PRIMERA (más antigua) vela bajista del grupo.
+            // El desplazamiento es válido si el cuerpo alcista actual cierra POR ENCIMA de ella.
+            refWick_b = high[groupStart_b]
+
+            if close > refWick_b
+
+                // ── PASO 3: calcular zona OB usando solo cuerpos ─────────────
+                obTop_b = float(na)
+                obBot_b = float(na)
+
+                for m = groupEnd_b to groupStart_b
+                    if not na(close[m])
+                        bHigh = math.max(open[m], close[m])
+                        bLow  = math.min(open[m], close[m])
+                        obTop_b := na(obTop_b) ? bHigh : math.max(obTop_b, bHigh)
+                        obBot_b := na(obBot_b) ? bLow  : math.min(obBot_b, bLow)
+
+                // Evitar duplicados: no crear un OB que empiece en el mismo bar_index
+                leftBar_b = bar_index - groupStart_b
+                isDup_b   = false
+                if array.size(bullLeft) > 0
+                    for d = 0 to array.size(bullLeft) - 1
+                        if array.get(bullLeft, d) == leftBar_b
+                            isDup_b := true
+                            break
+
+                if not isDup_b and not na(obTop_b) and not na(obBot_b)
+                    // Rotar si se alcanzó el límite máximo de OBs visibles
+                    if array.size(bullBoxes) >= i_maxOB
+                        box.delete(array.shift(bullBoxes))
+                        label.delete(array.shift(bullLabels))
+                        array.shift(bullTop)
+                        array.shift(bullBot)
+                        array.shift(bullMit)
+                        array.shift(bullLeft)
+
+                    extMode_b = i_extend ? extend.right : extend.none
+
+                    // Dibujar rectángulo (solo cuerpos, sin mechas)
+                    newBox_b = box.new(
+                         left         = leftBar_b,
+                         top          = obTop_b,
+                         right        = bar_index,
+                         bottom       = obBot_b,
+                         bgcolor      = i_colorBull,
+                         border_color = color.new(color.green, 50),
+                         border_width = 1,
+                         extend       = extMode_b)
+
+                    // Etiqueta dentro del rectángulo
+                    newLbl_b = label.new(
+                         x         = leftBar_b,
+                         y         = (obTop_b + obBot_b) / 2,
+                         text      = "+OB",
+                         style     = label.style_label_right,
+                         color     = color.new(color.green, 85),
+                         textcolor = color.white,
+                         size      = size.tiny)
+
+                    array.push(bullBoxes,  newBox_b)
+                    array.push(bullLabels, newLbl_b)
+                    array.push(bullTop,    obTop_b)
+                    array.push(bullBot,    obBot_b)
+                    array.push(bullMit,    false)
+                    array.push(bullLeft,   leftBar_b)
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // SECCIÓN 1+2+3 — DETECCIÓN Y DIBUJO DEL -OB (OB BAJISTA)
+    //
+    // Trigger: vela actual es bajista (cuerpo).
+    // Paso 1 — Detectar el último grupo consecutivo de velas ALCISTAS mirando atrás.
+    // Paso 2 — Validar desplazamiento: close actual < low de la primera vela del grupo.
+    // Paso 3 — Dibujar rectángulo usando solo los cuerpos del grupo.
+    // ═══════════════════════════════════════════════════════════════════════════
+    if i_showBear and close < open
+
+        groupEnd_r   = -1
+        groupStart_r = -1
+        groupCount_r = 0
+
+        for j = 1 to i_dispCandles
+            if not na(close[j]) and close[j] > open[j]
+                groupEnd_r := j
+                break
+
+        if groupEnd_r != -1
+            for k = groupEnd_r to groupEnd_r + i_maxCandles - 1
+                if not na(close[k]) and close[k] > open[k]
+                    groupStart_r := k
+                    groupCount_r += 1
+                else
+                    break
+
+        if groupCount_r >= i_minCandles and groupCount_r <= i_maxCandles
+            // refWick = mecha inferior de la PRIMERA (más antigua) vela alcista del grupo.
+            refWick_r = low[groupStart_r]
+
+            if close < refWick_r
+
+                obTop_r = float(na)
+                obBot_r = float(na)
+
+                for m = groupEnd_r to groupStart_r
+                    if not na(close[m])
+                        bHigh = math.max(open[m], close[m])
+                        bLow  = math.min(open[m], close[m])
+                        obTop_r := na(obTop_r) ? bHigh : math.max(obTop_r, bHigh)
+                        obBot_r := na(obBot_r) ? bLow  : math.min(obBot_r, bLow)
+
+                leftBar_r = bar_index - groupStart_r
+                isDup_r   = false
+                if array.size(bearLeft) > 0
+                    for d = 0 to array.size(bearLeft) - 1
+                        if array.get(bearLeft, d) == leftBar_r
+                            isDup_r := true
+                            break
+
+                if not isDup_r and not na(obTop_r) and not na(obBot_r)
+                    if array.size(bearBoxes) >= i_maxOB
+                        box.delete(array.shift(bearBoxes))
+                        label.delete(array.shift(bearLabels))
+                        array.shift(bearTop)
+                        array.shift(bearBot)
+                        array.shift(bearMit)
+                        array.shift(bearLeft)
+
+                    extMode_r = i_extend ? extend.right : extend.none
+
+                    newBox_r = box.new(
+                         left         = leftBar_r,
+                         top          = obTop_r,
+                         right        = bar_index,
+                         bottom       = obBot_r,
+                         bgcolor      = i_colorBear,
+                         border_color = color.new(color.red, 50),
+                         border_width = 1,
+                         extend       = extMode_r)
+
+                    newLbl_r = label.new(
+                         x         = leftBar_r,
+                         y         = (obTop_r + obBot_r) / 2,
+                         text      = "-OB",
+                         style     = label.style_label_right,
+                         color     = color.new(color.red, 85),
+                         textcolor = color.white,
+                         size      = size.tiny)
+
+                    array.push(bearBoxes,  newBox_r)
+                    array.push(bearLabels, newLbl_r)
+                    array.push(bearTop,    obTop_r)
+                    array.push(bearBot,    obBot_r)
+                    array.push(bearMit,    false)
+                    array.push(bearLeft,   leftBar_r)
